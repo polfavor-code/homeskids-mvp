@@ -84,33 +84,16 @@ export default function InvitePage() {
 
     useEffect(() => {
         const fetchInvite = async () => {
-            console.log("Fetching invite with token:", token);
+            // Invite details come from a SECURITY DEFINER function: the visitor is usually
+            // logged out, and RLS (correctly) hides invites, children and homes from anon users.
+            const { data: preview, error: previewError } = await supabase
+                .rpc("get_invite_preview", { p_token: token });
 
-            // First try invites (new V2 model)
-            const { data: v2Data, error: v2Error } = await supabase
-                .from("invites")
-                .select(`
-                    *,
-                    child:children!child_id (
-                        id,
-                        name,
-                        avatar_url
-                    ),
-                    home:homes!home_id (
-                        id,
-                        name
-                    )
-                `)
-                .eq("token", token)
-                .eq("status", "pending")
-                .single();
+            if (previewError) {
+                console.error("Invite preview error:", previewError);
+            }
 
-            console.log("V2 invite fetch result:", { v2Data, v2Error });
-
-            if (v2Data) {
-                console.log("📸 V2 invite data:", { child: v2Data.child, home: v2Data.home });
-
-                // Helper function to get signed URL for avatar
+            if (preview) {
                 const getSignedAvatarUrl = async (avatarPath: string | null): Promise<string | null> => {
                     if (!avatarPath) return null;
                     const { data: urlData } = await supabase.storage
@@ -119,102 +102,28 @@ export default function InvitePage() {
                     return urlData?.signedUrl || null;
                 };
 
-                // Fetch selected children (use selected_child_ids if it exists, even if empty)
-                // Only fall back to child_id for old invites that don't have selected_child_ids
-                let selectedChildren: Array<{ id: string; name: string; avatarUrl: string | null }> = [];
-                const hasSelectedChildIds = Array.isArray(v2Data.selected_child_ids);
-                const childIds = hasSelectedChildIds
-                    ? v2Data.selected_child_ids
-                    : (v2Data.child_id ? [v2Data.child_id] : []);
+                const toMember = async (m: { id: string; name: string; avatar_url: string | null }) => ({
+                    id: m.id,
+                    name: m.name,
+                    avatarUrl: await getSignedAvatarUrl(m.avatar_url),
+                });
 
-                if (childIds.length > 0) {
-                    const { data: childrenData } = await supabase
-                        .from("children")
-                        .select("id, name, avatar_url")
-                        .in("id", childIds);
+                const selectedChildren = await Promise.all((preview.children || []).map(toMember));
+                const selectedPets = await Promise.all((preview.pets || []).map(toMember));
 
-                    if (childrenData) {
-                        selectedChildren = await Promise.all(
-                            childrenData.map(async (child) => ({
-                                id: child.id,
-                                name: child.name,
-                                avatarUrl: await getSignedAvatarUrl(child.avatar_url),
-                            }))
-                        );
-                    }
-                }
-
-                // Fetch selected pets
-                let selectedPets: Array<{ id: string; name: string; avatarUrl: string | null }> = [];
-                if (v2Data.selected_pet_ids?.length > 0) {
-                    const { data: petsData } = await supabase
-                        .from("pets")
-                        .select("id, name, avatar_url")
-                        .in("id", v2Data.selected_pet_ids);
-
-                    if (petsData) {
-                        selectedPets = await Promise.all(
-                            petsData.map(async (pet) => ({
-                                id: pet.id,
-                                name: pet.name,
-                                avatarUrl: await getSignedAvatarUrl(pet.avatar_url),
-                            }))
-                        );
-                    }
-                }
-
-                // Combine all selected members for avatar display
                 const selectedMembers = [
-                    ...selectedChildren.map(c => ({ ...c, isChild: true })),
-                    ...selectedPets.map(p => ({ ...p, isChild: false })),
+                    ...selectedChildren.map((c: any) => ({ ...c, isChild: true })),
+                    ...selectedPets.map((p: any) => ({ ...p, isChild: false })),
                 ];
 
                 setInvite({
-                    ...v2Data,
-                    child_name: v2Data.child?.name,
-                    home_name: v2Data.home?.name,
+                    ...preview,
+                    child_name: preview.child?.name,
+                    home_name: preview.home?.name,
                     selectedChildren,
                     selectedPets,
                     selectedMembers,
                     isV2: true,
-                });
-                setLoading(false);
-                return;
-            }
-
-            // Fallback to old invites table (V1 model)
-            const { data: v1Data, error: v1Error } = await supabase
-                .from("invites")
-                .select("*, families(name)")
-                .eq("token", token)
-                .single();
-
-            console.log("V1 invite fetch result:", { v1Data, v1Error });
-
-            if (v1Data) {
-                // Fetch child name for V1
-                const { data: childData } = await supabase
-                    .from("children")
-                    .select("name, avatar_url")
-                    .eq("family_id", v1Data.family_id)
-                    .limit(1)
-                    .single();
-
-                let childAvatarUrl = null;
-                if (childData?.avatar_url) {
-                    const { data: urlData, error: urlError } = await supabase.storage
-                        .from("avatars")
-                        .createSignedUrl(childData.avatar_url, 3600); // 1 hour expiry
-                    if (!urlError && urlData?.signedUrl) {
-                        childAvatarUrl = urlData.signedUrl;
-                    }
-                }
-
-                setInvite({
-                    ...v1Data,
-                    child_name: childData?.name || null,
-                    child_avatar_url: childAvatarUrl,
-                    isV2: false,
                 });
             }
 
@@ -227,16 +136,8 @@ export default function InvitePage() {
     const handleJoinV2 = async (userId: string) => {
         if (!invite) return;
 
-        // Check if the home has pets (to set manages_pets for caregiver)
-        let hasPets = false;
-        if (invite.home_id) {
-            const { data: petSpaces } = await supabase
-                .from("pet_spaces")
-                .select("id")
-                .eq("home_id", invite.home_id)
-                .limit(1);
-            hasPets = (petSpaces?.length ?? 0) > 0;
-        }
+        // Whether the invited home has pets (computed server-side in get_invite_preview)
+        const hasPets = !!invite.home_has_pets;
 
         // 1. Create/update profile
         // Also set manages_children/manages_pets based on what they're being invited to access
@@ -257,164 +158,15 @@ export default function InvitePage() {
             throw new Error("Failed to create profile");
         }
 
-        // 2. Use database function to accept invite (bypasses RLS)
-        // This creates child_guardians, child_access, and permission overrides
+        // 2. Accept the invite server-side. accept_invite_v2 runs as the signed-in user and
+        //    creates child_guardians / child_access / permission overrides / pet_access,
+        //    home_memberships and child_space_access in one transaction.
         const { data: acceptResult, error: acceptError } = await supabase
-            .rpc("accept_invite", {
-                p_invite_id: invite.id,
-                p_user_id: userId,
-            });
+            .rpc("accept_invite_v2", { p_invite_id: invite.id });
 
-        if (acceptError) {
-            console.error("Accept invite RPC error:", acceptError);
-            // Fall back to direct inserts (may fail due to RLS but worth trying)
-            // Use invite_type to determine guardian vs helper (new model)
-            // Fall back to role check for legacy invites without invite_type
-            const isGuardian = invite.invite_type === "guardian" ||
-                (!invite.invite_type && (invite.invitee_role === "parent" || invite.invitee_role === "step_parent"));
-
-            // Map invitee_role to valid helper_type values
-            // DB constraint only allows: 'family_member', 'friend', 'nanny'
-            const mapRoleToHelperType = (role: string): string => {
-                switch (role) {
-                    case "nanny": return "nanny";
-                    case "babysitter": return "nanny";
-                    case "family_member": return "family_member";
-                    case "family_friend": return "friend";
-                    case "friend": return "friend";
-                    default: return "friend";
-                }
-            };
-
-            // Get list of children to grant access to
-            // For guardian invites with selected_child_ids, use those
-            // Otherwise fall back to single child_id (if it exists)
-            const childIdsToGrant = invite.selected_child_ids?.length > 0
-                ? invite.selected_child_ids
-                : (invite.child_id ? [invite.child_id] : []);
-
-            // Get list of pets to grant access to (guardians only)
-            const petIdsToGrant = invite.selected_pet_ids || [];
-
-            if (isGuardian) {
-                // Guardian: Create child_guardians records for each child
-                for (const childId of childIdsToGrant) {
-                    const { error: guardianError } = await supabase.from("child_guardians").insert({
-                        child_id: childId,
-                        user_id: userId,
-                        guardian_role: invite.invitee_role,
-                    });
-                    if (guardianError && !guardianError.message?.includes("duplicate")) {
-                        console.error("Guardian fallback error:", guardianError);
-                    }
-                }
-
-                // Guardian: Create pet_access records for each pet
-                for (const petId of petIdsToGrant) {
-                    const { error: petAccessError } = await supabase.from("pet_access").upsert({
-                        pet_id: petId,
-                        user_id: userId,
-                        role_type: "owner", // Guardians get owner access to pets
-                    }, { onConflict: "pet_id,user_id" });
-                    if (petAccessError) {
-                        console.error("Pet access fallback error:", petAccessError);
-                    }
-                }
-            }
-
-            // Create child_access records
-            for (const childId of childIdsToGrant) {
-                const { error: accessError } = await supabase.from("child_access").upsert({
-                    child_id: childId,
-                    user_id: userId,
-                    role_type: isGuardian ? "guardian" : "helper",
-                    helper_type: !isGuardian ? mapRoleToHelperType(invite.invitee_role) : null,
-                    access_level: isGuardian ? "manage" : "view",
-                }, { onConflict: "child_id,user_id" });
-                if (accessError) {
-                    console.error("Child access fallback error:", accessError);
-                }
-            }
-        } else {
-            console.log("Accept invite result:", acceptResult);
-        }
-
-        // 4. Handle home access based on invite type
-        // Guardian: Get access to ALL homes linked to their children (with admin rights)
-        // Helper: Get access to ONLY the specific home in the invite (no admin rights)
-        const isGuardianInvite = invite.invite_type === "guardian" ||
-            (!invite.invite_type && (invite.invitee_role === "parent" || invite.invitee_role === "step_parent"));
-
-        if (isGuardianInvite) {
-            // Guardian: Get ALL homes linked to the selected children
-            const childIdsToGrant = invite.selected_child_ids?.length > 0
-                ? invite.selected_child_ids
-                : (invite.child_id ? [invite.child_id] : []);
-
-            // Get all child_spaces for these children to find all homes
-            const { data: childSpaces } = await supabase
-                .from("child_spaces")
-                .select("id, home_id")
-                .in("child_id", childIdsToGrant);
-
-            if (childSpaces && childSpaces.length > 0) {
-                // Get unique home IDs
-                const homeIds = Array.from(new Set(childSpaces.map(cs => cs.home_id)));
-
-                // Add guardian to each home as admin
-                for (const homeId of homeIds) {
-                    await supabase.from("home_memberships").upsert({
-                        home_id: homeId,
-                        user_id: userId,
-                        is_home_admin: true, // Guardians are home admins
-                    }, {
-                        onConflict: "home_id,user_id",
-                    });
-                }
-
-                // Grant child_space_access for all child_spaces
-                for (const childSpace of childSpaces) {
-                    await supabase.from("child_space_access").upsert({
-                        child_space_id: childSpace.id,
-                        user_id: userId,
-                        can_view_address: true,
-                    }, {
-                        onConflict: "child_space_id,user_id",
-                    });
-                }
-            }
-        } else if (invite.home_id) {
-            // Helper: Only add to the specific home in the invite
-            await supabase.from("home_memberships").upsert({
-                home_id: invite.home_id,
-                user_id: userId,
-                is_home_admin: false, // Helpers are NOT home admins
-            }, {
-                onConflict: "home_id,user_id",
-            });
-
-            // Get child_spaces for selected children at this specific home only
-            const childIdsToGrant = invite.selected_child_ids?.length > 0
-                ? invite.selected_child_ids
-                : (invite.child_id ? [invite.child_id] : []);
-
-            const { data: childSpaces } = await supabase
-                .from("child_spaces")
-                .select("id")
-                .eq("home_id", invite.home_id)
-                .in("child_id", childIdsToGrant);
-
-            if (childSpaces) {
-                for (const childSpace of childSpaces) {
-                    await supabase.from("child_space_access").upsert({
-                        child_space_id: childSpace.id,
-                        user_id: userId,
-                        can_view_address: true,
-                    }, {
-                        onConflict: "child_space_id,user_id",
-                    });
-                }
-            }
+        if (acceptError || !acceptResult?.success) {
+            console.error("Accept invite error:", acceptError || acceptResult);
+            throw new Error(acceptResult?.error || "Failed to accept invite");
         }
 
         // 5. Auto-select the invited child
